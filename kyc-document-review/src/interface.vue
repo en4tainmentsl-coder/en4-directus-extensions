@@ -2,6 +2,12 @@
 	<div class="kyc-review">
 		<!-- ── Signed out ─────────────────────────────────────── -->
 		<template v-if="!session">
+			<v-notice v-if="expired" type="warning">
+				Your review session timed out and was signed out automatically. Sign in
+				again to continue — this is deliberate, so that decisions are never
+				recorded against a session left open from an earlier sitting.
+			</v-notice>
+
 			<v-notice type="info">
 				Sign in with your Supabase admin account to view identity documents.
 				This is separate from your Directus login so that each reviewer's
@@ -25,11 +31,44 @@
 
 		<!-- ── Signed in ──────────────────────────────────────── -->
 		<template v-else>
-			<div class="who">
-				<v-icon name="verified_user" small />
-				<span>{{ session.user.email }}</span>
-				<v-button x-small secondary @click="signOut">Sign out</v-button>
-			</div>
+			<!-- WHO IS BEING REVIEWED. Must come first: a reviewer asked to make an
+			     identity decision about three UUIDs nearly approved the wrong
+			     performer on 2026-11-22. -->
+			<v-notice v-if="subjectLoaded" type="info" class="subject">
+				<div class="subject-lines">
+					<span class="subject-label">Reviewing</span>
+					<strong class="subject-stage">{{ subject.stageName || '— no stage name on file —' }}</strong>
+					<span class="subject-full">
+						Name on record:
+						<strong>{{ subject.fullName || '— no full name on file —' }}</strong>
+					</span>
+				</div>
+			</v-notice>
+
+			<v-notice v-else-if="subjectError" type="danger">
+				<strong>Could not load this performer's name.</strong>
+				{{ subjectError }}
+				<br />The record below is identified only by UUID. Do not approve or
+				reject until you are certain whose profile this is.
+			</v-notice>
+
+			<v-notice v-else type="info">Loading performer…</v-notice>
+
+			<!-- WHO IS ACTING. Deliberately a prominent notice and not grey chrome:
+			     this session, not the Directus login, is what sensitive_asset_access_log
+			     and the approval signature are attributed to. -->
+			<v-notice type="warning" class="acting">
+				<div class="acting-row">
+					<span>
+						Decisions and document views will be recorded as
+						<strong>{{ session.user.email }}</strong>
+						<template v-if="sessionRemaining > 0">
+							· session ends in {{ sessionRemainingLabel }}
+						</template>
+					</span>
+					<v-button x-small secondary @click="signOut">Sign out</v-button>
+				</div>
+			</v-notice>
 
 			<v-notice v-if="!nicHash" type="warning">
 				<strong>No NIC hash on file.</strong>
@@ -149,7 +188,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { Session } from '@supabase/supabase-js';
 import { supabase } from './supabase';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config';
@@ -182,15 +221,74 @@ const password = ref('');
 const authError = ref('');
 const authBusy = ref(false);
 
+// The panel's Supabase session — NOT the Directus login — is what
+// sensitive_asset_access_log and the approval signature are attributed to.
+// A session persisted from an earlier sitting silently files the next
+// reviewer's work under the previous person. That happened on 2026-11-22:
+// a decision and four document loads were recorded against admin.001.
+//
+// Decided 2026-12-17: expire the session on a timer rather than comparing the
+// Directus user against the Supabase user. Those two legitimately differ while
+// Praveen reviews from the shared `admin@` Directus account, so an equality
+// guard would lock out the only reviewer who cannot have his own seat.
+const PANEL_SESSION_MAX_MS = 60 * 60 * 1000;
+const SIGNED_IN_AT_KEY = 'en4-kyc-review-signed-in-at';
+
+const signedInAt = ref<number | null>(null);
+const expired = ref(false);
+let expiring = false;
+
+const sessionRemaining = computed(() => {
+	if (!session.value || signedInAt.value === null) return 0;
+	return Math.max(0, Math.ceil((signedInAt.value + PANEL_SESSION_MAX_MS - now.value) / 1000));
+});
+
+const sessionRemainingLabel = computed(() => {
+	const s = sessionRemaining.value;
+	const m = Math.floor(s / 60);
+	return m >= 1 ? `${m} min` : `${s}s`;
+});
+
+function readSignedInAt(): number | null {
+	const raw = window.localStorage.getItem(SIGNED_IN_AT_KEY);
+	if (!raw) return null;
+	const t = Number(raw);
+	return Number.isFinite(t) ? t : null;
+}
+
+// Returns true if the session was stale and has been signed out.
+async function expireIfStale(): Promise<boolean> {
+	if (!session.value || expiring) return false;
+	const startedAt = signedInAt.value;
+	// A missing timestamp means the session predates this build. Treat it as
+	// stale: that is exactly the sticky session this change exists to kill.
+	if (startedAt === null || Date.now() - startedAt >= PANEL_SESSION_MAX_MS) {
+		expiring = true;
+		await signOut();
+		expired.value = true;
+		expiring = false;
+		return true;
+	}
+	return false;
+}
+
 async function signIn() {
 	authBusy.value = true;
 	authError.value = '';
+	expired.value = false;
 	const { data, error } = await supabase.auth.signInWithPassword({
 		email: email.value,
 		password: password.value,
 	});
-	if (error) authError.value = error.message;
-	else session.value = data.session;
+	if (error) {
+		authError.value = error.message;
+	} else {
+		session.value = data.session;
+		const t = Date.now();
+		window.localStorage.setItem(SIGNED_IN_AT_KEY, String(t));
+		signedInAt.value = t;
+		await loadSubject();
+	}
 	password.value = '';
 	authBusy.value = false;
 }
@@ -198,8 +296,68 @@ async function signIn() {
 async function signOut() {
 	await supabase.auth.signOut();
 	session.value = null;
+	window.localStorage.removeItem(SIGNED_IN_AT_KEY);
+	signedInAt.value = null;
+	clearSubject();
 	clearAll();
 }
+
+// ── Who is being reviewed ───────────────────────────────────────────
+// Read with the reviewer's own session via the talent_profile_reviewer_read
+// RLS policy (is_named_reviewer()). Not the Directus API and not service_role,
+// so this read is attributable like every other action in this panel.
+const subject = reactive<{ stageName: string; fullName: string }>({ stageName: '', fullName: '' });
+const subjectLoaded = ref(false);
+const subjectError = ref('');
+
+function clearSubject() {
+	subject.stageName = '';
+	subject.fullName = '';
+	subjectLoaded.value = false;
+	subjectError.value = '';
+}
+
+async function loadSubject() {
+	const talentId = values.value.talent_id;
+	if (!session.value) return;
+	if (!talentId) {
+		subjectError.value = 'This record has no talent_id.';
+		subjectLoaded.value = false;
+		return;
+	}
+
+	subjectLoaded.value = false;
+	subjectError.value = '';
+
+	const { data, error } = await supabase
+		.from('profiles_talent')
+		.select('stage_name, full_name')
+		.eq('id', talentId)
+		.maybeSingle();
+
+	if (error) {
+		subjectError.value = error.message;
+		return;
+	}
+	if (!data) {
+		subjectError.value = 'No performer profile matches this record.';
+		return;
+	}
+
+	subject.stageName = data.stage_name ?? '';
+	subject.fullName = data.full_name ?? '';
+	subjectLoaded.value = true;
+}
+
+// Directus keeps this component mounted when moving between records, so the
+// name must follow talent_id rather than only loading once on mount.
+watch(
+	() => values.value.talent_id,
+	() => {
+		clearSubject();
+		if (session.value) loadSubject();
+	}
+);
 
 // ── Documents ───────────────────────────────────────────────────────
 type Side = 'front' | 'back';
@@ -233,6 +391,7 @@ async function load(side: Side) {
 	const s = state[side];
 	const objectKey = values.value[`nic_${side}_public_id`];
 	if (!objectKey || !session.value) return;
+	if (await expireIfStale()) return;
 
 	s.busy = true;
 	s.error = '';
@@ -322,6 +481,7 @@ async function submit(decision: 'approve' | 'reject') {
 		error.value = 'No talent_id on this record.';
 		return;
 	}
+	if (await expireIfStale()) return;
 
 	busy.value = true;
 	error.value = '';
@@ -351,12 +511,23 @@ async function submit(decision: 'approve' | 'reject') {
 			return;
 		}
 
+		const emailed = body.notified
+			? 'The talent has been emailed.'
+			: 'WARNING: the email was not sent.';
+
+		// Under 2-of-3 the first approval records a signature WITHOUT publishing.
+		// review-talent returns now_live / approvals_now / approvals_required for
+		// exactly this reason; saying "Approved" on the first click would be false
+		// and the talent gets no email at that point either.
 		result.value = {
 			ok: true,
 			message:
-				decision === 'approve'
-					? `Approved. ${body.notified ? 'The talent has been emailed.' : 'WARNING: the email was not sent.'}`
-					: `Rejected. ${body.notified ? 'The talent has been emailed.' : 'WARNING: the email was not sent.'}`,
+				decision === 'reject'
+					? `Rejected. ${emailed}`
+					: body.now_live
+						? `Approved and now live. ${emailed}`
+						: `Your signature is recorded (${body.approvals_now ?? 1} of ${body.approvals_required ?? 2}). `
+							+ `The profile is NOT live yet and the talent has NOT been emailed — a second reviewer must approve it.`,
 		};
 	} catch (err: any) {
 		error.value = err?.message || 'Network error.';
@@ -378,8 +549,17 @@ onMounted(async () => {
 	// logged per view, so scrolling past this field must not create one.
 	const { data } = await supabase.auth.getSession();
 	session.value = data.session;
+	signedInAt.value = readSignedInAt();
+
+	// Kills any session left open from an earlier sitting, including every
+	// session that existed before this build (no timestamp = stale).
+	if (!(await expireIfStale()) && session.value) {
+		await loadSubject();
+	}
+
 	ticker = window.setInterval(() => {
 		now.value = Date.now();
+		void expireIfStale();
 		(['front', 'back'] as Side[]).forEach((side) => {
 			if (state[side].expiresAt && state[side].expiresAt <= now.value) {
 				state[side].url = '';
@@ -397,7 +577,13 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .signin { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
-.who { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+.subject { margin-bottom: 8px; }
+.subject-lines { display: flex; flex-direction: column; gap: 2px; }
+.subject-label { color: var(--theme--foreground-subdued); font-size: 13px; }
+.subject-stage { font-size: 20px; line-height: 1.2; }
+.subject-full { font-size: 14px; }
+.acting { margin-bottom: 12px; }
+.acting-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; width: 100%; flex-wrap: wrap; }
 .docs { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
 .doc { flex: 1 1 320px; border: var(--theme--border-width) solid var(--theme--border-color-subdued); border-radius: var(--theme--border-radius); padding: 12px; }
 .doc-head { display: flex; justify-content: space-between; margin-bottom: 8px; }

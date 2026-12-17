@@ -9,3 +9,15 @@
 # fingerprint changes and gitleaks flags it again. Do not broaden this to a
 # path or rule-level allowlist.
 37b9c63c9e4fd8d491c5529e201e4f324737ef3e:kyc-document-review/src/config.ts:jwt:6
+
+# Supabase anon key in edit-review/src/config.ts - the same key, copied
+# verbatim from kyc-document-review/src/config.ts.
+#
+# Verified 2026-12-12: decoded claims are role=anon, ref=sqovyodycuyajmumcjnn.
+# Public by design - it is served to every browser that loads the extension,
+# and RLS is the control that protects the data.
+#
+# Pinned to a commit-specific fingerprint for the same reason as the entry
+# above: if that line ever changes, the fingerprint changes and gitleaks
+# flags it again.
+e59ea99e9e6c9d651f67b2ef1ad9389848c82cb7:edit-review/src/config.ts:jwt:6

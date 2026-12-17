@@ -9,28 +9,34 @@ on:
 permissions:
   contents: read
 
-defaults:
-  run:
-    working-directory: kyc-document-review
-
 jobs:
-  build:
+  extension:
     runs-on: ubuntu-latest
+    strategy:
+      # Both extensions are reported, rather than the second being hidden
+      # behind the first one's failure.
+      fail-fast: false
+      matrix:
+        extension:
+          - kyc-document-review
+          - edit-review
     steps:
       - name: Checkout repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: kyc-document-review/package-lock.json
+          cache-dependency-path: ${{ matrix.extension }}/package-lock.json
 
       - name: Install dependencies
+        working-directory: ${{ matrix.extension }}
         run: npm ci
 
       - name: Build
+        working-directory: ${{ matrix.extension }}
         run: npm run build
 
       # Must run AFTER build: `directus-extension validate` checks that the
@@ -39,6 +45,7 @@ jobs:
       # locally (stale dist present) and fails in CI — exactly what happened
       # on the first run.
       - name: Validate extension manifest
+        working-directory: ${{ matrix.extension }}
         run: npm run validate
 
       # ── Regression guard ─────────────────────────────────────────────────
@@ -49,6 +56,7 @@ jobs:
       # to find. If someone ever trims this back to ['string'], fail loudly
       # here rather than discover it again in the admin panel.
       - name: Assert interface declares both string and text
+        working-directory: ${{ matrix.extension }}
         run: |
           if ! grep -q '\["string","text"\]' dist/index.js; then
             echo "::error::dist/index.js does not declare types: ['string','text']."
@@ -57,3 +65,20 @@ jobs:
             exit 1
           fi
           echo "types: ['string','text'] present in build output."
+
+  # Branch protection requires a context named exactly "build". A matrix job
+  # reports as "build (edit-review)" and "build (kyc-document-review)", so the
+  # bare name never appears and the PR waits on a check that cannot arrive.
+  # This job keeps that one name pointing at the matrix result.
+  build:
+    runs-on: ubuntu-latest
+    needs: extension
+    if: always()
+    steps:
+      - name: Report matrix result
+        run: |
+          if [ "${{ needs.extension.result }}" != "success" ]; then
+            echo "::error::One or more extension builds failed."
+            exit 1
+          fi
+          echo "All extension builds passed."

@@ -54,6 +54,18 @@
 
 			<v-notice v-else type="info">Loading performer…</v-notice>
 
+			<!-- The photos clients will see. Public Cloudinary images, so unlike the
+			     NIC they need no presigned URL and write no access-log row. -->
+			<div v-if="subjectLoaded" class="photos">
+				<div v-for="p in photos" :key="p.label" class="photo">
+					<strong>{{ p.label }}</strong>
+					<v-notice v-if="!p.url" type="warning">Not uploaded.</v-notice>
+					<a v-else :href="p.url" target="_blank" rel="noopener noreferrer">
+						<img :src="p.url" :alt="p.label" />
+					</a>
+				</div>
+			</div>
+
 			<!-- WHO IS ACTING. Deliberately a prominent notice and not grey chrome:
 			     this session, not the Directus login, is what sensitive_asset_access_log
 			     and the approval signature are attributed to. -->
@@ -306,13 +318,24 @@ async function signOut() {
 // Read with the reviewer's own session via the talent_profile_reviewer_read
 // RLS policy (is_named_reviewer()). Not the Directus API and not service_role,
 // so this read is attributable like every other action in this panel.
-const subject = reactive<{ stageName: string; fullName: string }>({ stageName: '', fullName: '' });
+const subject = reactive<{ stageName: string; fullName: string; profilePhoto: string; coverPhoto: string }>({
+	stageName: '',
+	fullName: '',
+	profilePhoto: '',
+	coverPhoto: '',
+});
+const photos = computed(() => [
+	{ label: 'Profile picture', url: subject.profilePhoto },
+	{ label: 'Cover picture', url: subject.coverPhoto },
+]);
 const subjectLoaded = ref(false);
 const subjectError = ref('');
 
 function clearSubject() {
 	subject.stageName = '';
 	subject.fullName = '';
+	subject.profilePhoto = '';
+	subject.coverPhoto = '';
 	subjectLoaded.value = false;
 	subjectError.value = '';
 }
@@ -331,7 +354,7 @@ async function loadSubject() {
 
 	const { data, error } = await supabase
 		.from('profiles_talent')
-		.select('stage_name, full_name')
+		.select('stage_name, full_name, profile_photo_url, cover_photo_url')
 		.eq('id', talentId)
 		.maybeSingle();
 
@@ -346,6 +369,8 @@ async function loadSubject() {
 
 	subject.stageName = data.stage_name ?? '';
 	subject.fullName = data.full_name ?? '';
+	subject.profilePhoto = data.profile_photo_url ?? '';
+	subject.coverPhoto = data.cover_photo_url ?? '';
 	subjectLoaded.value = true;
 }
 
@@ -584,6 +609,9 @@ onBeforeUnmount(() => {
 .subject-full { font-size: 14px; }
 .acting { margin-bottom: 12px; }
 .acting-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; width: 100%; flex-wrap: wrap; }
+.photos { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
+.photo { flex: 1 1 240px; display: flex; flex-direction: column; gap: 8px; }
+.photo img { width: 100%; height: 200px; object-fit: contain; background: var(--theme--background-subdued); border-radius: var(--theme--border-radius); }
 .docs { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
 .doc { flex: 1 1 320px; border: var(--theme--border-width) solid var(--theme--border-color-subdued); border-radius: var(--theme--border-radius); padding: 12px; }
 .doc-head { display: flex; justify-content: space-between; margin-bottom: 8px; }

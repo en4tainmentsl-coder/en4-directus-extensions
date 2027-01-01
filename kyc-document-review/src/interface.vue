@@ -66,6 +66,21 @@
 				</div>
 			</div>
 
+			<v-notice v-if="mediaError" type="danger">
+				<strong>Could not load the performance photos.</strong> {{ mediaError }}
+			</v-notice>
+
+			<!-- Links, not embedded players: the admin panel's content policy blocks
+			     other sites' frames, and performers use more than YouTube. -->
+			<div v-if="subjectLoaded" class="videos">
+				<div v-for="v in videos" :key="v.label" class="video">
+					<strong>{{ v.label }}</strong>
+					<v-notice v-if="!v.url" type="warning">Not provided.</v-notice>
+					<a v-else-if="v.safe" :href="v.url" target="_blank" rel="noopener noreferrer">{{ v.url }}</a>
+					<v-notice v-else type="danger">Not a web link: {{ v.url }}</v-notice>
+				</div>
+			</div>
+
 			<!-- WHO IS ACTING. Deliberately a prominent notice and not grey chrome:
 			     this session, not the Directus login, is what sensitive_asset_access_log
 			     and the approval signature are attributed to. -->
@@ -318,16 +333,36 @@ async function signOut() {
 // Read with the reviewer's own session via the talent_profile_reviewer_read
 // RLS policy (is_named_reviewer()). Not the Directus API and not service_role,
 // so this read is attributable like every other action in this panel.
-const subject = reactive<{ stageName: string; fullName: string; profilePhoto: string; coverPhoto: string }>({
+const subject = reactive<{
+	stageName: string;
+	fullName: string;
+	profilePhoto: string;
+	coverPhoto: string;
+	trailerVideo: string;
+	liveVideo: string;
+	performancePhotos: string[];
+}>({
 	stageName: '',
 	fullName: '',
 	profilePhoto: '',
 	coverPhoto: '',
+	trailerVideo: '',
+	liveVideo: '',
+	performancePhotos: [],
 });
 const photos = computed(() => [
 	{ label: 'Profile picture', url: subject.profilePhoto },
 	{ label: 'Cover picture', url: subject.coverPhoto },
+	...subject.performancePhotos.map((url, i) => ({ label: `Performance photo ${i + 1}`, url })),
 ]);
+// The performer typed these, so only http(s) becomes something to click.
+const videos = computed(() =>
+	[
+		{ label: 'Trailer video', url: subject.trailerVideo.trim() },
+		{ label: 'Live performance video', url: subject.liveVideo.trim() },
+	].map((v) => ({ ...v, safe: /^https?:\/\//i.test(v.url) }))
+);
+const mediaError = ref('');
 const subjectLoaded = ref(false);
 const subjectError = ref('');
 
@@ -336,6 +371,10 @@ function clearSubject() {
 	subject.fullName = '';
 	subject.profilePhoto = '';
 	subject.coverPhoto = '';
+	subject.trailerVideo = '';
+	subject.liveVideo = '';
+	subject.performancePhotos = [];
+	mediaError.value = '';
 	subjectLoaded.value = false;
 	subjectError.value = '';
 }
@@ -352,11 +391,26 @@ async function loadSubject() {
 	subjectLoaded.value = false;
 	subjectError.value = '';
 
-	const { data, error } = await supabase
-		.from('profiles_talent')
-		.select('stage_name, full_name, profile_photo_url, cover_photo_url')
-		.eq('id', talentId)
-		.maybeSingle();
+	const [{ data, error }, media] = await Promise.all([
+		supabase
+			.from('profiles_talent')
+			.select(
+				'stage_name, full_name, profile_photo_url, cover_photo_url, url_trailer_video, url_live_performance_video'
+			)
+			.eq('id', talentId)
+			.maybeSingle(),
+		// Approved rows only. On a live profile, a photo still awaiting review
+		// belongs to the Profile Edit Review panel.
+		supabase
+			.from('talent_media')
+			.select('cloudinary_secure_url, sort_order')
+			.eq('talent_id', talentId)
+			.not('approved_at', 'is', null)
+			.order('sort_order'),
+	]);
+
+	// The reviewer may have moved to another record while this was loading.
+	if (values.value.talent_id !== talentId) return;
 
 	if (error) {
 		subjectError.value = error.message;
@@ -371,6 +425,12 @@ async function loadSubject() {
 	subject.fullName = data.full_name ?? '';
 	subject.profilePhoto = data.profile_photo_url ?? '';
 	subject.coverPhoto = data.cover_photo_url ?? '';
+	subject.trailerVideo = data.url_trailer_video ?? '';
+	subject.liveVideo = data.url_live_performance_video ?? '';
+	subject.performancePhotos = (media.data ?? [])
+		.map((m) => m.cloudinary_secure_url)
+		.filter((url): url is string => Boolean(url));
+	mediaError.value = media.error?.message ?? '';
 	subjectLoaded.value = true;
 }
 
@@ -612,6 +672,9 @@ onBeforeUnmount(() => {
 .photos { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
 .photo { flex: 1 1 240px; display: flex; flex-direction: column; gap: 8px; }
 .photo img { width: 100%; height: 200px; object-fit: contain; background: var(--theme--background-subdued); border-radius: var(--theme--border-radius); }
+.videos { display: flex; flex-direction: column; gap: 12px; margin-bottom: 12px; }
+.video { display: flex; flex-direction: column; gap: 4px; }
+.video a { color: var(--theme--primary); text-decoration: underline; overflow-wrap: anywhere; }
 .docs { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
 .doc { flex: 1 1 320px; border: var(--theme--border-width) solid var(--theme--border-color-subdued); border-radius: var(--theme--border-radius); padding: 12px; }
 .doc-head { display: flex; justify-content: space-between; margin-bottom: 8px; }

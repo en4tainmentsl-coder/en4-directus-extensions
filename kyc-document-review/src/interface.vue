@@ -111,6 +111,39 @@
 				<strong>{{ kycStatus || 'unknown' }}</strong>
 			</v-notice>
 
+			<!-- The server matched the date against the NUMBER TYPED, not the card in the
+			     photo. Someone can type a number that suits a false date, so the
+			     comparison with the photo is the reviewer's. -->
+			<v-notice v-if="nicCheckError" type="danger">
+				<strong>Could not load the date of birth.</strong> {{ nicCheckError }}
+				Do not approve until you can compare it with the NIC.
+			</v-notice>
+			<v-notice v-else-if="nicCheck" :type="nicCheck.matches ? 'info' : 'warning'">
+				<div class="subject-lines">
+					<span>
+						Date of birth entered:
+						<strong>{{ nicCheck.dateOfBirth || '— none on file —' }}</strong>
+					</span>
+					<span v-if="nicCheck.matches">It matches the NIC number they typed.</span>
+					<span v-else>It has not been checked against their NIC number.</span>
+					<span v-if="nicCheck.blocked > 0">
+						Refused before this because the two did not match:
+						<strong>{{ nicCheck.blocked }} {{ nicCheck.blocked === 1 ? 'time' : 'times' }}</strong>
+					</span>
+					<strong>Check that the card in the photo shows this date and ends in these digits.</strong>
+				</div>
+			</v-notice>
+
+			<!-- A warning, never a block: someone who has put the problem right is
+			     allowed a second chance. -->
+			<v-notice v-if="priorError" type="danger">
+				<strong>Could not check for an earlier rejection.</strong> {{ priorError }}
+			</v-notice>
+			<v-notice v-else-if="prior" type="warning">
+				<strong>This NIC was rejected on {{ prior.on }}: {{ prior.reason }}</strong>
+				<br />That profile has since been deleted. Check that the problem has been put right.
+			</v-notice>
+
 			<div class="docs">
 				<div v-for="doc in docs" :key="doc.side" class="doc">
 					<div class="doc-head">
@@ -366,7 +399,33 @@ const mediaError = ref('');
 const subjectLoaded = ref(false);
 const subjectError = ref('');
 
+// Through reviewer_nic_check(), which answers named reviewers only. Reading
+// talent_identity directly would need a policy that also exposes the NIC hash.
+const nicCheck = ref<{ dateOfBirth: string; matches: boolean; blocked: number } | null>(null);
+const nicCheckError = ref('');
+
+// Formatted from the parts: new Date('1994-01-01') is UTC midnight, which is the
+// day before in any browser west of Greenwich.
+function longDate(iso: string | null): string {
+	if (!iso) return '';
+	const [y, m, d] = iso.split('-').map(Number);
+	return new Date(y, m - 1, d).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+// Rejected before for a serious reason, on a profile that has since been erased.
+const prior = ref<{ on: string; reason: string } | null>(null);
+const priorError = ref('');
+const PRIOR_REASONS: Record<string, string> = {
+	identity_mismatch: "the details didn't match the NIC.",
+	duplicate_account: 'it was a duplicate account.',
+	unsuitable_content: 'the content was unsuitable.',
+};
+
 function clearSubject() {
+	nicCheck.value = null;
+	nicCheckError.value = '';
+	prior.value = null;
+	priorError.value = '';
 	subject.stageName = '';
 	subject.fullName = '';
 	subject.profilePhoto = '';
@@ -390,8 +449,12 @@ async function loadSubject() {
 
 	subjectLoaded.value = false;
 	subjectError.value = '';
+	nicCheck.value = null;
+	nicCheckError.value = '';
+	prior.value = null;
+	priorError.value = '';
 
-	const [{ data, error }, media] = await Promise.all([
+	const [{ data, error }, media, check, earlier] = await Promise.all([
 		supabase
 			.from('profiles_talent')
 			.select(
@@ -407,6 +470,8 @@ async function loadSubject() {
 			.eq('talent_id', talentId)
 			.not('approved_at', 'is', null)
 			.order('sort_order'),
+		supabase.rpc('reviewer_nic_check', { p_talent_id: talentId }).maybeSingle(),
+		supabase.rpc('reviewer_prior_rejection', { p_talent_id: talentId }).maybeSingle(),
 	]);
 
 	// The reviewer may have moved to another record while this was loading.
@@ -431,6 +496,21 @@ async function loadSubject() {
 		.map((m) => m.cloudinary_secure_url)
 		.filter((url): url is string => Boolean(url));
 	mediaError.value = media.error?.message ?? '';
+	const row = check.data as { date_of_birth: string | null; matches_nic: boolean; blocked_attempts: number } | null;
+	if (check.error || !row) {
+		nicCheckError.value = check.error?.message ?? 'No result came back.';
+	} else {
+		nicCheck.value = {
+			dateOfBirth: longDate(row.date_of_birth),
+			matches: row.matches_nic,
+			blocked: row.blocked_attempts,
+		};
+	}
+	const before = earlier.data as { rejected_on: string; reason: string } | null;
+	priorError.value = earlier.error?.message ?? '';
+	prior.value = before
+		? { on: longDate(before.rejected_on), reason: PRIOR_REASONS[before.reason] ?? before.reason }
+		: null;
 	subjectLoaded.value = true;
 }
 
